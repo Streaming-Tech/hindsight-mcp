@@ -13,10 +13,10 @@ from urllib.parse import parse_qs
 
 import httpx
 from jsonschema import Draft202012Validator
-from mcp.client.stdio import stdio_client
-from mirror import Hindsight, Mirror
-
 from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from mirror import Hindsight, Mirror
 
 BANKS = {"engineering": "Reusable development knowledge", "example-org": "Organisation findings"}
 STAMP = "2026-11-01T09:15:00+00:00"
@@ -375,6 +375,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                         "HINDSIGHT_API_KEY": "synthetic-key",
                         "MIRROR_BANKS_JSON": json.dumps(BANKS),
                         "MIRROR_STATE_DIR": directory + "/state",
+                        "MCP_TRANSPORT": "stdio",
                     },
                 )
                 async with (

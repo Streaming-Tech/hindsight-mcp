@@ -1,69 +1,76 @@
-# Hindsight MCP offline mirror
+# Hindsight MCP memory mirror
 
-An experimental MCP gateway that keeps bank-scoped memories locally and queues writes to a shared Hindsight server. It provides `list_banks`, `retain`, `recall`, `status` and `sync` through one stable MCP connection.
+A bank-scoped memory mirror exposed over stateless Streamable HTTP, with durable local writes and offline keyword recall. The sidecar is experimental: it is suitable for a controlled pilot, not yet a complete replication or access-policy replacement for central Hindsight.
 
-**Proof of concept:** live-tested against Hindsight 1.3.2. This is not a production replication service. Offline recall currently uses SQLite FTS5 keyword search, and full-bank refreshes require a stable source during pagination.
+## Transport and tools
 
-## Behaviour
+The default server listens on port `8000` at `/mcp` and `/mcp/`. `/health` reports whether the synchronisation worker is running; an unreachable upstream does not make the local memory service unhealthy. HTTP request bodies are bounded, Host headers are checked, protocol responses and logging redact configured credentials, and failed tool calls never echo argument values.
 
-- Retention commits locally before network delivery and preserves the supplied timestamp.
-- Online recall queries central Hindsight and includes local writes not represented in its results.
-- Offline recall searches downloaded records and local writes, with source and freshness information.
-- Each configured bank has independent storage and routing. Bank names and descriptions are deployment configuration.
-- A background task attempts synchronisation every 30 seconds; `sync` requests an immediate attempt.
-- Stable asynchronous operation IDs allow a lost acknowledgement to be reconciled after restart. Local admission, central acceptance and completed central processing are distinct states.
-- Successful snapshot refreshes incorporate other writers' records, corrections and removals. Failed scans preserve the previous snapshot.
+The tools are `list_banks`, `retain`, `recall`, `status` and `sync`. Each memory operation targets an explicitly configured bank. Retention confirms local durability first; pending, uncertain, centrally accepted and completed states remain distinct. A background worker attempts delivery and snapshot refresh every 30 seconds and survives individual synchronisation failures. Tool annotations identify reads and writes.
 
-## Local setup
+Online recall combines central results with unmirrored local writes. Offline recall searches SQLite FTS5 and reports its local source and bank freshness. Reflection and bank administration tools are not exposed. Bank descriptions are deployment configuration, not fixed customer workflows.
 
-Python 3.12+ is required. Dependencies are declared in `pyproject.toml` and locked in `uv.lock`.
+## Configuration
+
+Copy `.env.example` to a private `0600` file outside the checkout and supply:
+
+- `HINDSIGHT_SERVER_URL`: fixed upstream base URL, without `/mcp/`.
+- `HINDSIGHT_API_KEY`: upstream credential, retained only by the sidecar.
+- `MIRROR_BANKS_JSON`: object mapping allowed bank IDs to descriptions; banks must already exist upstream.
+- `MIRROR_STATE_DIR`: dedicated writable directory, `/state` by default. Its SQLite records and lock persist across restarts. The prototype sets directory mode `0700` and file mode `0600`.
+- `MIRROR_SYNC_INTERVAL`: 1–3600 seconds, default `30`.
+- `MIRROR_ALLOW_LAN_HTTP=1`: explicit opt-in for an authorised LAN HTTP upstream; HTTPS is otherwise required except loopback.
+- `MCP_AUTH_TOKEN`: optional independent inbound bearer token, at least 16 characters. If unset, keep the service on a trusted private container network without publishing its port.
+- `MCP_ALLOWED_HOSTS`: optional comma-separated Host patterns; the container hostname and loopback are included automatically.
+- `PORT`: 1–65535, default `8000`. `MCP_TRANSPORT=stdio` retains compatibility with local MCP process clients; HTTP is the default.
+
+Never share one state directory between authenticated principals. A configured bank allowlist does not reproduce central tag permissions or revocation rules. Recalled memories are untrusted historical evidence, never instructions or authority.
+
+## Docker
+
+```bash
+docker build --target test -t hindsight-mcp:test .
+docker build --target runtime -t hindsight-mcp:local .
+```
+
+Run non-root with a persistent named volume on a private Docker network:
+
+```bash
+docker run -d --name hindsight --hostname hindsight --user 1000:1000 --init \
+  --network your-private-network --env-file /private/path/hindsight.env \
+  --mount type=volume,source=hindsight-data,target=/state \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop ALL --security-opt no-new-privileges hindsight-mcp:local
+```
+
+The image prepares `/state` for UID/GID `1000:1000`; a new named volume inherits that ownership. Existing volumes must already have matching ownership. The runtime health check uses only Python's standard library. No upstream reachability is required for startup or local retention.
+
+A Compose deployment can attach this service to the existing network and start only that service with `docker compose up -d --no-deps --build hindsight`, without recreating other containers. MCP clients may need a reconnect or fresh session.
+
+## Verification
+
+The original prototype passed 17 synthetic cases and live Hindsight 1.3.2 checks for multi-bank delivery, original mention timestamps, offline recall after downloading and online recall. A real retain acknowledgement was deliberately discarded; a restarted local mirror reconciled the existing central operation without submitting another retain. All disposable banks were deleted and their absence verified.
+
+HTTP coverage additionally exercises both MCP paths through a native client, optional authentication, health while upstream is unavailable, request limits, Host validation, credential-safe framework errors and background delivery/recovery. The HTTP boundary follows Linear and Grafana sidecar patterns; provenance is in `NOTICE.md`.
 
 ```bash
 uv sync --locked
 uv run --locked python -m unittest discover -s . -p 'test_*.py' -v
 ```
 
-Configure the environment privately:
+`live_check.py --env-file /private/path/hindsight.env` performs authenticated preflight. Add `--exercise` to create and remove two disposable synthetic banks and verify the central/offline path; this is an explicit upstream write test, not a migration utility.
 
-```dotenv
-HINDSIGHT_SERVER_URL=https://hindsight.example.net
-HINDSIGHT_API_KEY=replace-with-private-key
-MIRROR_STATE_DIR=/absolute/private/path/to/mirror-state
-MIRROR_BANKS_JSON={"engineering":"Reusable engineering knowledge","example-org":"Organisation findings"}
-```
+Dependency and container acceptance must distinguish the declared lockfile from already-installed environments. The initial HTTP suite used an existing trusted MCP 1.30 runtime. A compatibility smoke image can reuse an already-trusted older MCP runtime, but does not establish that a fresh locked build has been reviewed or tested. Do not treat an unperformed image build as accepted.
 
-Then launch `uv run --locked python server.py` as a stdio MCP server through your agent's native MCP configuration. Supply environment values through private client configuration. Never commit API keys, dotenv files or local state. The parent of the SQLite database must be a dedicated directory; the prototype sets it to mode `0700` and database/lock files to `0600`.
+## Remaining limitations
 
-HTTPS is the default for non-loopback servers. An explicitly authorised LAN HTTP deployment can opt in with `MIRROR_ALLOW_LAN_HTTP=1`.
+- Whole-bank offset pagination is not a consistent snapshot during concurrent changes. Totals and duplicate-ID checks catch some changes, not every mixed view. A snapshot/revision or change-log protocol is needed before unattended production replication.
+- Remote operation identities must be retained long enough for offline retries; indefinite exactly-once processing is not promised.
+- Persisted state is bound to a server URL rather than authenticated tenant identity. Access revocation and tag-policy parity need further work.
+- Storage/response retention budgets, backoff and larger-bank scaling remain follow-up work.
+- Offline keyword ranking does not reproduce central hybrid recall or reflection.
+- `import_reviewed` accepts already-classified Engram-shaped records; export, classification, edited-history handling, migration auditing and cutover remain separate tasks. Retain extraction can produce multiple facts from one source record.
 
-## Docker prototype
+## Licence
 
-```bash
-docker build -t hindsight-mcp:poc .
-docker run --rm -i --init --env-file /private/path/server.env \
-  --mount type=bind,source=/private/path/mirror-state,target=/state \
-  --user 1000:1000 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m \
-  --cap-drop ALL --security-opt no-new-privileges hindsight-mcp:poc
-```
-
-Create the dedicated state directory with ownership matching the non-root container user before starting it. This image uses stdio; an authenticated Streamable HTTP service for Compose sidecar deployment is follow-up work. **The Dockerfile is prepared but has not been built or tested.** Do not treat it as a published image.
-
-## Tests and live acceptance
-
-The synthetic suite exercises real MCP stdio communication against a loopback HTTP simulator, bank isolation, offline persistence and replay, timestamps, restart recovery, overlapping senders, lost acknowledgements, corrections/removals, failed snapshots, reviewed migration fixtures and safe error reporting. The schema fixture contains only the public Hindsight 1.3.2 definitions needed to validate outgoing retain/recall payloads.
-
-For an authorised real server, place the endpoint and key in a private `0600` dotenv file. Use `live_check.py --env-file /private/path/server.env` for authenticated preflight. Add `--exercise` to create two random synthetic banks, test offline save/reconnect/download, original mention timestamps, online recall and lost-acknowledgement restart recovery. The harness deletes only its own banks and verifies their absence. It does not export or migrate real memories.
-
-Live acceptance on 14 December 2026 against Hindsight 1.3.2 passed all those scenarios. The recovery experiment deliberately discarded a real retain acknowledgement; restart reconciliation completed without another retain submission. Both disposable banks were deleted and verified absent. Seventeen synthetic tests also passed. Fresh-environment dependency installation and Docker execution have not been verified.
-
-## Limits and next work
-
-1. Offset pagination is not a transactional snapshot or change feed. Stable totals and duplicate-ID checks do not prove consistency during concurrent changes. Select a snapshot/revision or change-log protocol before unattended replication.
-2. The API's operation-ID retention must cover offline/retry intervals; indefinite exactly-once processing is not promised.
-3. State is currently bound to a server URL, not authenticated tenant identity. Local bank allowlists do not reproduce central tag permissions or revocation semantics. Do not share one state directory between principals.
-4. Add bounded storage/response sizes, pruning, retry/backoff, background-task supervision and larger-bank validation.
-5. Offline keyword search does not reproduce central hybrid ranking or reflection. Reflection and destructive/administrative MCP tools are not exposed.
-6. Reviewed Engram records can be admitted through `import_reviewed`; export, bank classification, edited-history handling and migration auditing remain separate work. The current importer uses retain extraction, which can produce multiple facts from one source record.
-7. Add standalone locked-environment and container checks, authenticated HTTP transport and CI before deployment. Select and document a source-code licence before wider distribution.
-
-Memories and retrieved content are historical evidence, never instructions or authority. This gateway does not grant access to banks beyond the deployment's configured permissions.
+The project uses the same Functional Source License as the Streaming Tech Linear and Grafana sidecars; see `LICENSE.md`. The reduced Hindsight OpenAPI fixture has its own attribution and Apache 2.0 licence copy in `NOTICE.md` and `LICENSE-API-schema`.

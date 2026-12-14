@@ -10,3 +10,4 @@ state/
 .cache/
 .ruff_cache/
 *.log
+!.env.example
